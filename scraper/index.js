@@ -11,20 +11,20 @@ const USER_AGENT =
     "FlyRankInternship-A9/1.0 (+https://github.com/MhaHabibAbdelkerim/Web-Scraping-Pipeline)";
 
 const TIMEOUT_MS = 5000;
-
 const MAX_CATALOGUE_PAGES = 3;
-
 const REQUEST_DELAY_MS = 500;
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
 fs.mkdirSync(
     path.join(CACHE_DIR, "books"),
     { recursive: true }
 );
+
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function getCacheFile(pageNumber) {
     return path.join(
@@ -47,10 +47,10 @@ function getBookCachePath(bookUrl) {
     );
 }
 
+
 async function fetchPage(url, pageNumber) {
     const cacheFile = getCacheFile(pageNumber);
 
-    // Use cache if available.
     if (fs.existsSync(cacheFile)) {
         const html = fs.readFileSync(
             cacheFile,
@@ -123,7 +123,6 @@ async function fetchPage(url, pageNumber) {
 async function fetchBookPage(bookUrl) {
     const cacheFile = getBookCachePath(bookUrl);
 
-    // Use cached HTML when available.
     if (fs.existsSync(cacheFile)) {
         const html = fs.readFileSync(
             cacheFile,
@@ -195,7 +194,6 @@ async function fetchBookPage(bookUrl) {
     }
 }
 
-
 function extractBookLinks(html, pageUrl) {
     const $ = cheerio.load(html);
 
@@ -203,6 +201,7 @@ function extractBookLinks(html, pageUrl) {
 
     $("article.product_pod h3 a").each(
         (index, element) => {
+
             const href = $(element).attr("href");
 
             if (!href) {
@@ -219,10 +218,7 @@ function extractBookLinks(html, pageUrl) {
     return links;
 }
 
-function extractNextPageUrl(
-    html,
-    pageUrl
-) {
+function extractNextPageUrl(html, pageUrl) {
     const $ = cheerio.load(html);
 
     const nextLink =
@@ -237,6 +233,199 @@ function extractNextPageUrl(
         pageUrl
     ).href;
 }
+
+function normalizePrice(priceText) {
+    if (!priceText) {
+        return null;
+    }
+
+    const cleaned =
+        priceText.replace(/[£,\s]/g, "");
+
+    const price =
+        Number.parseFloat(cleaned);
+
+    if (!Number.isFinite(price)) {
+        return null;
+    }
+
+    return price;
+}
+
+function normalizeAvailability(availabilityText) {
+    if (!availabilityText) {
+        return {
+            availability: null,
+            stock_count: null
+        };
+    }
+
+    const normalizedText =
+        availabilityText
+            .replace(/\s+/g, " ")
+            .trim();
+
+    const stockMatch =
+        normalizedText.match(
+            /\((\d+)\s+available\)/i
+        );
+
+    const stockCount = stockMatch
+        ? Number.parseInt(stockMatch[1], 10)
+        : null;
+
+    const availability =
+        normalizedText
+            .replace(
+                /\(\d+\s+available\)/i,
+                ""
+            )
+            .trim();
+
+    return {
+        availability:
+            availability || null,
+
+        stock_count:
+            stockCount
+    };
+}
+
+function normalizeRating(ratingText) {
+    if (!ratingText) {
+        return null;
+    }
+
+    const ratings = {
+        One: 1,
+        Two: 2,
+        Three: 3,
+        Four: 4,
+        Five: 5
+    };
+
+    const normalizedText =
+        ratingText.trim();
+
+    return ratings[normalizedText] ?? null;
+}
+
+function validateBook(book) {
+    const errors = [];
+
+    if (
+        !book.title ||
+        typeof book.title !== "string"
+    ) {
+        errors.push("invalid_title");
+    }
+
+    if (
+        !book.product_url ||
+        typeof book.product_url !== "string"
+    ) {
+        errors.push("invalid_product_url");
+    }
+
+    if (
+        book.price_gbp !== null &&
+        (
+            !Number.isFinite(book.price_gbp) ||
+            book.price_gbp < 0
+        )
+    ) {
+        errors.push("invalid_price");
+    }
+
+    if (
+        book.rating !== null &&
+        (
+            !Number.isInteger(book.rating) ||
+            book.rating < 1 ||
+            book.rating > 5
+        )
+    ) {
+        errors.push("invalid_rating");
+    }
+
+    if (
+        book.stock_count !== null &&
+        (
+            !Number.isInteger(book.stock_count) ||
+            book.stock_count < 0
+        )
+    ) {
+        errors.push("invalid_stock_count");
+    }
+
+    if (
+        !book.source_page ||
+        typeof book.source_page !== "string"
+    ) {
+        errors.push("invalid_source_page");
+    }
+
+    if (
+        !book.fetched_at ||
+        typeof book.fetched_at !== "string"
+    ) {
+        errors.push("invalid_fetched_at");
+    }
+
+    return {
+        valid: errors.length === 0,
+        errors
+    };
+}
+
+function normalizeBook(rawBook) {
+    const availabilityData =
+        normalizeAvailability(
+            rawBook.availability_text
+        );
+
+    const book = {
+        title:
+            rawBook.title?.trim() || null,
+
+        product_url:
+            rawBook.product_url,
+
+        price_gbp:
+            normalizePrice(
+                rawBook.price_text
+            ),
+
+        availability:
+            availabilityData.availability,
+
+        stock_count:
+            availabilityData.stock_count,
+
+        rating:
+            normalizeRating(
+                rawBook.rating_text
+            ),
+
+        description:
+            rawBook.description?.trim() || null,
+
+        source_page:
+            rawBook.source_page,
+
+        fetched_at:
+            rawBook.fetched_at
+    };
+
+    const validation =
+        validateBook(book);
+
+    return {
+        book,
+        validation
+    };
+}
+
 async function discoverBooks() {
     let currentUrl = START_URL;
 
@@ -250,10 +439,11 @@ async function discoverBooks() {
     ) {
         cataloguePages++;
 
-        const html = await fetchPage(
-            currentUrl,
-            cataloguePages
-        );
+        const html =
+            await fetchPage(
+                currentUrl,
+                cataloguePages
+            );
 
         const bookLinks =
             extractBookLinks(
@@ -327,10 +517,8 @@ async function discoverBooks() {
         `unique_urls=${uniqueBooks.length}`
     );
 
-
     return uniqueBooks;
 }
-
 
 function extractBookRecord(
     html,
@@ -357,35 +545,39 @@ function extractBookRecord(
             .replace(/\s+/g, " ")
             .trim();
 
-
     const ratingText =
         $("div.product_main .star-rating")
             .attr("class")
             ?.replace("star-rating", "")
             .trim() || null;
-            
+
     const description =
         $("#product_description")
             .next("p")
             .text()
             .trim() || null;
 
-
     return {
-        title: title || null,
+        title:
+            title || null,
 
-        product_url: bookUrl,
+        product_url:
+            bookUrl,
 
-        price_text: priceText || null,
+        price_text:
+            priceText || null,
 
         availability_text:
             availabilityText || null,
 
-        rating_text: ratingText,
+        rating_text:
+            ratingText,
 
-        description: description,
+        description:
+            description,
 
-        source_page: sourcePage,
+        source_page:
+            sourcePage,
 
         fetched_at:
             new Date().toISOString()
@@ -395,7 +587,11 @@ function extractBookRecord(
 async function extractAllBooks(books) {
     const records = [];
 
+    let successful = 0;
+    let failed = 0;
+
     for (const book of books) {
+
         try {
             const html =
                 await fetchBookPage(
@@ -411,24 +607,62 @@ async function extractAllBooks(books) {
 
             records.push(record);
 
+            successful++;
+
         } catch (error) {
-            
+
+            failed++;
+
             console.error(
                 `ERROR book=${book.product_url}: ${error.message}`
             );
         }
     }
 
-    return records;
+    return {
+        records,
+        successful,
+        failed
+    };
 }
 
+function normalizeAndValidateBooks(records) {
+    const normalizedBooks = [];
+
+    let validCount = 0;
+    let invalidCount = 0;
+
+    for (const rawBook of records) {
+
+        const result =
+            normalizeBook(rawBook);
+
+        normalizedBooks.push({
+            ...result.book,
+            validation_errors:
+                result.validation.errors
+        });
+
+        if (result.validation.valid) {
+            validCount++;
+        } else {
+            invalidCount++;
+        }
+    }
+
+    return {
+        books: normalizedBooks,
+        validCount,
+        invalidCount
+    };
+}
 
 async function main() {
 
     const books =
         await discoverBooks();
 
-    const records =
+    const extraction =
         await extractAllBooks(
             books
         );
@@ -440,13 +674,68 @@ async function main() {
     );
 
     console.log(
-        `detail_pages=${records.length}`
+        `detail_pages=${extraction.records.length}`
     );
 
-    if (records.length > 0) {
+    console.log(
+        `successful=${extraction.successful}`
+    );
+
+    console.log(
+        `failed=${extraction.failed}`
+    );
+
+    if (extraction.records.length > 0) {
+
+        console.log("");
+
+        console.log(
+            "----- FIRST RAW RECORD -----"
+        );
+
         console.log(
             JSON.stringify(
-                records[0],
+                extraction.records[0],
+                null,
+                2
+            )
+        );
+    }
+
+    const normalized =
+        normalizeAndValidateBooks(
+            extraction.records
+        );
+
+    console.log("");
+
+    console.log(
+        "----- STAGE 4 CHECKPOINT -----"
+    );
+
+    console.log(
+        `records=${normalized.books.length}`
+    );
+
+    console.log(
+        `valid=${normalized.validCount}`
+    );
+
+    console.log(
+        `invalid=${normalized.invalidCount}`
+    );
+
+    if (normalized.books.length > 0) {
+
+        console.log("");
+
+        console.log(
+            "----- FIRST NORMALIZED RECORD -----"
+        );
+
+        console.log(
+            JSON.stringify(
+                normalized.books[0],
                 null,
                 2
             )
@@ -454,11 +743,12 @@ async function main() {
     }
 }
 
-
 main().catch(error => {
+
     console.error(
         `ERROR: ${error.message}`
     );
 
     process.exitCode = 1;
 });
+
