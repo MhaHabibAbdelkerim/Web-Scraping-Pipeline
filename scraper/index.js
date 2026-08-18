@@ -5,7 +5,11 @@ const cheerio = require("cheerio");
 const START_URL =
     "https://books.toscrape.com/catalogue/page-1.html";
 
-const CACHE_DIR = path.join(__dirname, "..", "cache");
+const CACHE_DIR = path.join(
+    __dirname,
+    "..",
+    "cache"
+);
 
 const OUTPUT_DIR = path.join(
     __dirname,
@@ -17,29 +21,58 @@ const USER_AGENT =
     "FlyRankInternship-A9/1.0 (+https://github.com/MhaHabibAbdelkerim/Web-Scraping-Pipeline)";
 
 const TIMEOUT_MS = 5000;
-
 const MAX_CATALOGUE_PAGES = 3;
-
 const REQUEST_DELAY_MS = 500;
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
+const TEST_FAILURE =
+    process.env.TEST_FAILURE === "true";
 
-fs.mkdirSync(CACHE_DIR, {
-    recursive: true
-});
+const stats = {
+    pages_fetched: 0,
+    cache_hits: 0,
+    valid_records: 0,
+    invalid_records: 0,
+    failed_pages: 0,
+    retries: 0
+};
+
+const runStartedAt = new Date();
+
+fs.mkdirSync(
+    CACHE_DIR,
+    { recursive: true }
+);
 
 fs.mkdirSync(
     path.join(CACHE_DIR, "books"),
-    {
-        recursive: true
-    }
+    { recursive: true }
 );
 
-fs.mkdirSync(OUTPUT_DIR, {
-    recursive: true
-});
+fs.mkdirSync(
+    OUTPUT_DIR,
+    { recursive: true }
+);
+
+
+function sleep(ms) {
+    return new Promise(
+        resolve => setTimeout(resolve, ms)
+    );
+}
+
+function shouldRetry(error) {
+    if (error.name === "AbortError") {
+        return true;
+    }
+
+    if (
+        error.status >= 500 &&
+        error.status <= 599
+    ) {
+        return true;
+    }
+    return false;
+}
 
 function getCacheFile(pageNumber) {
     return path.join(
@@ -51,9 +84,10 @@ function getCacheFile(pageNumber) {
 function getBookCachePath(bookUrl) {
     const url = new URL(bookUrl);
 
-    const filename = url.pathname
-        .replace(/^\/+/, "")
-        .replace(/[\/\\:*?"<>|]/g, "_");
+    const filename =
+        url.pathname
+            .replace(/^\/+/, "")
+            .replace(/[\/\\:*?"<>|]/g, "_");
 
     return path.join(
         CACHE_DIR,
@@ -62,16 +96,22 @@ function getBookCachePath(bookUrl) {
     );
 }
 
-async function fetchPage(url, pageNumber) {
+async function fetchPage(
+    url,
+    pageNumber
+) {
     const cacheFile =
         getCacheFile(pageNumber);
 
     if (fs.existsSync(cacheFile)) {
+
         const html =
             fs.readFileSync(
                 cacheFile,
                 "utf8"
             );
+
+        stats.cache_hits++;
 
         console.log(
             `CACHE HIT page=${pageNumber} size=${Buffer.byteLength(
@@ -87,36 +127,57 @@ async function fetchPage(url, pageNumber) {
         `FETCH page=${pageNumber}`
     );
 
-    await sleep(REQUEST_DELAY_MS);
+    await sleep(
+        REQUEST_DELAY_MS
+    );
 
     const controller =
         new AbortController();
 
     const timeout =
-        setTimeout(() => {
-            controller.abort();
-        }, TIMEOUT_MS);
+        setTimeout(
+            () => {
+                controller.abort();
+            },
+            TIMEOUT_MS
+        );
 
     try {
+
         const response =
-            await fetch(url, {
-                method: "GET",
+            await fetch(
+                url,
+                {
+                    method: "GET",
 
-                headers: {
-                    "User-Agent": USER_AGENT
-                },
+                    headers: {
+                        "User-Agent":
+                            USER_AGENT
+                    },
 
-                signal: controller.signal
-            });
-
-        if (response.status !== 200) {
-            throw new Error(
-                `Fetch failed for ${url}: HTTP ${response.status} ${response.statusText}`
+                    signal:
+                        controller.signal
+                }
             );
+
+        if (
+            response.status !== 200
+        ) {
+            const error =
+                new Error(
+                    `Fetch failed for ${url}: HTTP ${response.status} ${response.statusText}`
+                );
+
+            error.status =
+                response.status;
+
+            throw error;
         }
 
         const html =
             await response.text();
+
+        stats.pages_fetched++;
 
         fs.writeFileSync(
             cacheFile,
@@ -138,21 +199,219 @@ async function fetchPage(url, pageNumber) {
         return html;
 
     } finally {
-        clearTimeout(timeout);
+
+        clearTimeout(
+            timeout
+        );
     }
 }
 
+function extractBookLinks(
+    html,
+    pageUrl
+) {
+    const $ =
+        cheerio.load(html);
 
-async function fetchBookPage(bookUrl) {
+    const links = [];
+
+    $(
+        "article.product_pod h3 a"
+    ).each(
+        (
+            index,
+            element
+        ) => {
+
+            const href =
+                $(element).attr(
+                    "href"
+                );
+
+            if (!href) {
+                return;
+            }
+
+            const absoluteUrl =
+                new URL(
+                    href,
+                    pageUrl
+                ).href;
+
+            links.push(
+                absoluteUrl
+            );
+        }
+    );
+
+    return links;
+}
+
+function extractNextPageUrl(
+    html,
+    pageUrl
+) {
+    const $ =
+        cheerio.load(html);
+
+    const nextLink =
+        $("li.next a")
+            .attr("href");
+
+    if (!nextLink) {
+        return null;
+    }
+
+    return new URL(
+        nextLink,
+        pageUrl
+    ).href;
+}
+
+async function discoverBooks() {
+
+    let currentUrl =
+        START_URL;
+
+    const discoveredBooks = [];
+
+    let cataloguePages = 0;
+
+    while (
+        currentUrl &&
+        cataloguePages <
+            MAX_CATALOGUE_PAGES
+    ) {
+
+        cataloguePages++;
+
+        const html =
+            await fetchPage(
+                currentUrl,
+                cataloguePages
+            );
+
+        const bookLinks =
+            extractBookLinks(
+                html,
+                currentUrl
+            );
+
+        console.log(
+            `page=${cataloguePages} book_links=${bookLinks.length}`
+        );
+
+        for (
+            const bookUrl
+            of bookLinks
+        ) {
+
+            discoveredBooks.push({
+                product_url:
+                    bookUrl,
+
+                source_page:
+                    currentUrl
+            });
+        }
+
+        if (
+            cataloguePages ===
+            MAX_CATALOGUE_PAGES
+        ) {
+            break;
+        }
+
+        const nextUrl =
+            extractNextPageUrl(
+                html,
+                currentUrl
+            );
+
+        if (!nextUrl) {
+
+            console.log(
+                "No next catalogue page found."
+            );
+
+            break;
+        }
+
+        console.log(
+            `next=${nextUrl}`
+        );
+
+        currentUrl =
+            nextUrl;
+    }
+
+    const uniqueBooks = [
+        ...new Map(
+            discoveredBooks.map(
+                book => [
+                    book.product_url,
+                    book
+                ]
+            )
+        ).values()
+    ];
+
+    if (TEST_FAILURE) {
+
+        uniqueBooks.push({
+            product_url:
+                "https://books.toscrape.com/catalogue/this-book-does-not-exist_0000/index.html",
+
+            source_page:
+                START_URL
+        });
+
+        console.log("");
+
+        console.log(
+            "TEST FAILURE MODE: added one deliberately broken URL"
+        );
+    }
+
+
+    console.log("");
+
+    console.log(
+        "----- STAGE 2 CHECKPOINT -----"
+    );
+
+    console.log(
+        `catalogue_pages=${cataloguePages}`
+    );
+
+    console.log(
+        `discovered=${discoveredBooks.length}`
+    );
+
+    console.log(
+        `unique_urls=${uniqueBooks.length}`
+    );
+
+    return uniqueBooks;
+}
+
+async function fetchBookPage(
+    bookUrl
+) {
     const cacheFile =
-        getBookCachePath(bookUrl);
+        getBookCachePath(
+            bookUrl
+        );
 
     if (fs.existsSync(cacheFile)) {
+
         const html =
             fs.readFileSync(
                 cacheFile,
                 "utf8"
             );
+
+        stats.cache_hits++;
 
         console.log(
             `CACHE HIT book=${bookUrl} size=${Buffer.byteLength(
@@ -168,111 +427,276 @@ async function fetchBookPage(bookUrl) {
         `FETCH book=${bookUrl}`
     );
 
-    await sleep(REQUEST_DELAY_MS);
+    let attempt = 0;
 
-    const controller =
-        new AbortController();
+    while (
+        attempt <= 1
+    ) {
 
-    const timeout =
-        setTimeout(() => {
-            controller.abort();
-        }, TIMEOUT_MS);
+        await sleep(
+            REQUEST_DELAY_MS
+        );
 
-    try {
-        const response =
-            await fetch(bookUrl, {
-                method: "GET",
+        const controller =
+            new AbortController();
 
-                headers: {
-                    "User-Agent": USER_AGENT
+        const timeout =
+            setTimeout(
+                () => {
+                    controller.abort();
                 },
-
-                signal: controller.signal
-            });
-
-        if (response.status !== 200) {
-            throw new Error(
-                `Fetch failed for ${bookUrl}: HTTP ${response.status} ${response.statusText}`
+                TIMEOUT_MS
             );
-        }
 
-        const html =
-            await response.text();
+        try {
 
-        fs.writeFileSync(
-            cacheFile,
-            html,
-            "utf8"
-        );
+            const response =
+                await fetch(
+                    bookUrl,
+                    {
+                        method: "GET",
 
-        console.log(
-            `response_size=${Buffer.byteLength(
-                html,
-                "utf8"
-            )} bytes`
-        );
+                        headers: {
+                            "User-Agent":
+                                USER_AGENT
+                        },
 
-        console.log(
-            `cached=${cacheFile}`
-        );
+                        signal:
+                            controller.signal
+                    }
+                );
 
-        return html;
+            if (
+                response.status !== 200
+            ) {
 
-    } finally {
-        clearTimeout(timeout);
-    }
-}
+                const error =
+                    new Error(
+                        `Fetch failed for ${bookUrl}: HTTP ${response.status} ${response.statusText}`
+                    );
 
-function extractBookLinks(
-    html,
-    pageUrl
-) {
-    const $ = cheerio.load(html);
+                error.status =
+                    response.status;
 
-    const links = [];
-
-    $("article.product_pod h3 a").each(
-        (index, element) => {
-            const href =
-                $(element).attr("href");
-
-            if (!href) {
-                return;
+                throw error;
             }
 
-            const absoluteUrl =
-                new URL(
-                    href,
-                    pageUrl
-                ).href;
+            const html =
+                await response.text();
 
-            links.push(absoluteUrl);
+            stats.pages_fetched++;
+
+            fs.writeFileSync(
+                cacheFile,
+                html,
+                "utf8"
+            );
+
+            console.log(
+                `response_size=${Buffer.byteLength(
+                    html,
+                    "utf8"
+                )} bytes`
+            );
+
+            console.log(
+                `cached=${cacheFile}`
+            );
+
+            return html;
+
+        } catch (error) {
+
+            if (
+                shouldRetry(error) &&
+                attempt < 1
+            ) {
+
+                attempt++;
+
+                stats.retries++;
+
+                console.log(
+                    `RETRY book=${bookUrl} attempt=${attempt}`
+                );
+
+                continue;
+            }
+
+            throw error;
+
+        } finally {
+
+            clearTimeout(
+                timeout
+            );
         }
-    );
-
-    return links;
-}
-
-function extractNextPageUrl(
-    html,
-    pageUrl
-) {
-    const $ = cheerio.load(html);
-
-    const nextLink =
-        $("li.next a").attr("href");
-
-    if (!nextLink) {
-        return null;
     }
 
-    return new URL(
-        nextLink,
-        pageUrl
-    ).href;
+    throw new Error(
+        `Failed to fetch ${bookUrl}`
+    );
 }
 
-function normalizePrice(priceText) {
+function extractBookRecord(
+    html,
+    bookUrl,
+    sourcePage
+) {
+    const $ =
+        cheerio.load(html);
+
+    const title =
+        $("div.product_main h1")
+            .text()
+            .trim();
+
+    const priceText =
+        $("div.product_main .price_color")
+            .first()
+            .text()
+            .trim();
+
+    const availabilityText =
+        $("div.product_main .availability")
+            .first()
+            .text()
+            .replace(
+                /\s+/g,
+                " "
+            )
+            .trim();
+
+    const ratingText =
+        $("div.product_main .star-rating")
+            .attr("class")
+            ?.replace(
+                "star-rating",
+                ""
+            )
+            .trim() ||
+        null;
+
+    const description =
+        $("#product_description")
+            .next("p")
+            .text()
+            .trim() ||
+        null;
+
+    return {
+
+        title:
+            title || null,
+
+        product_url:
+            bookUrl,
+
+        price_text:
+            priceText || null,
+
+        availability_text:
+            availabilityText ||
+            null,
+
+        rating_text:
+            ratingText,
+
+        description:
+            description,
+
+        source_page:
+            sourcePage,
+
+        fetched_at:
+            new Date()
+                .toISOString()
+    };
+}
+
+async function extractAllBooks(
+    books
+) {
+    const records = [];
+
+    const failedRecords = [];
+
+    let successful = 0;
+    let failed = 0;
+
+    for (
+        const book
+        of books
+    ) {
+
+        try {
+
+            const html =
+                await fetchBookPage(
+                    book.product_url
+                );
+
+            const record =
+                extractBookRecord(
+                    html,
+
+                    book.product_url,
+
+                    book.source_page
+                );
+
+            records.push(
+                record
+            );
+
+            successful++;
+
+        } catch (error) {
+
+            failed++;
+
+            stats.failed_pages++;
+
+            const failedRecord = {
+                product_url:
+                    book.product_url,
+
+                source_page:
+                    book.source_page,
+
+                error:
+                    error.message,
+
+                status:
+                    error.status ??
+                    null,
+
+                failed_at:
+                    new Date()
+                        .toISOString()
+            };
+
+            failedRecords.push(
+                failedRecord
+            );
+
+            console.error(
+                `ERROR book=${book.product_url}: ${error.message}`
+            );
+        }
+    }
+
+    return {
+        records,
+        failedRecords,
+        successful,
+        failed
+    };
+}
+
+function normalizePrice(
+    priceText
+) {
     if (!priceText) {
         return null;
     }
@@ -284,9 +708,15 @@ function normalizePrice(priceText) {
         );
 
     const price =
-        Number.parseFloat(cleaned);
+        Number.parseFloat(
+            cleaned
+        );
 
-    if (!Number.isFinite(price)) {
+    if (
+        !Number.isFinite(
+            price
+        )
+    ) {
         return null;
     }
 
@@ -297,14 +727,23 @@ function normalizeAvailability(
     availabilityText
 ) {
     if (!availabilityText) {
+
         return {
-            availability: null,
-            stock_count: null
+            availability:
+                null,
+
+            stock_count:
+                null
         };
     }
 
     const normalizedText =
-        availabilityText.trim();
+        availabilityText
+            .replace(
+                /\s+/g,
+                " "
+            )
+            .trim();
 
     const stockMatch =
         normalizedText.match(
@@ -322,21 +761,25 @@ function normalizeAvailability(
     const availability =
         normalizedText
             .replace(
-                /\s*\(\d+\s+available\)/i,
+                /\(\d+\s+available\)/i,
                 ""
             )
             .trim();
 
     return {
+
         availability:
-            availability || null,
+            availability ||
+            null,
 
         stock_count:
             stockCount
     };
 }
 
-function normalizeRating(ratingText) {
+function normalizeRating(
+    ratingText
+) {
     if (!ratingText) {
         return null;
     }
@@ -353,13 +796,15 @@ function normalizeRating(ratingText) {
         ratingText.trim();
 
     return (
-        ratings[normalizedText] ??
-        null
+        ratings[
+            normalizedText
+        ] ?? null
     );
 }
 
-
-function validateBook(book) {
+function validateBook(
+    book
+) {
     const errors = [];
 
     if (
@@ -377,6 +822,15 @@ function validateBook(book) {
     ) {
         errors.push(
             "invalid_product_url"
+        );
+
+    } else if (
+        !book.product_url.startsWith(
+            "https://"
+        )
+    ) {
+        errors.push(
+            "product_url_not_https"
         );
     }
 
@@ -449,13 +903,16 @@ function validateBook(book) {
     };
 }
 
-function normalizeBook(rawBook) {
+function normalizeBook(
+    rawBook
+) {
     const availabilityData =
         normalizeAvailability(
             rawBook.availability_text
         );
 
     const book = {
+
         title:
             rawBook.title?.trim() ||
             null,
@@ -491,7 +948,9 @@ function normalizeBook(rawBook) {
     };
 
     const validation =
-        validateBook(book);
+        validateBook(
+            book
+        );
 
     return {
         book,
@@ -500,82 +959,61 @@ function normalizeBook(rawBook) {
     };
 }
 
-async function discoverBooks() {
-    let currentUrl =
-        START_URL;
+function normalizeAndValidateBooks(
+    records
+) {
+    const validBooks = [];
 
-    const discoveredBooks = [];
+    const invalidBooks = [];
 
-    let cataloguePages = 0;
-
-    while (
-        currentUrl &&
-        cataloguePages <
-            MAX_CATALOGUE_PAGES
+    for (
+        const rawBook
+        of records
     ) {
-        cataloguePages++;
 
-        const html =
-            await fetchPage(
-                currentUrl,
-                cataloguePages
+        const result =
+            normalizeBook(
+                rawBook
             );
-
-        const bookLinks =
-            extractBookLinks(
-                html,
-                currentUrl
-            );
-
-        console.log(
-            `page=${cataloguePages} book_links=${bookLinks.length}`
-        );
-
-        for (
-            const bookUrl
-            of bookLinks
-        ) {
-            discoveredBooks.push({
-                product_url:
-                    bookUrl,
-
-                source_page:
-                    currentUrl
-            });
-        }
 
         if (
-            cataloguePages ===
-            MAX_CATALOGUE_PAGES
+            result.validation.valid
         ) {
-            break;
-        }
 
-        const nextUrl =
-            extractNextPageUrl(
-                html,
-                currentUrl
+            validBooks.push(
+                result.book
             );
 
-        if (!nextUrl) {
-            console.log(
-                "No next catalogue page found."
-            );
+        } else {
 
-            break;
+            invalidBooks.push({
+                record:
+                    result.book,
+
+                errors:
+                    result.validation.errors
+            });
         }
-
-        console.log(
-            `next=${nextUrl}`
-        );
-
-        currentUrl =
-            nextUrl;
     }
 
-    const uniqueBooks = [
+    stats.valid_records =
+        validBooks.length;
+
+    stats.invalid_records =
+        invalidBooks.length;
+
+    return {
+        validBooks,
+        invalidBooks
+    };
+}
+
+function saveBooksToJson(
+    records
+) {
+    const uniqueRecords = [
         ...new Map(
-            discoveredBooks.map(
+            records.map(
                 book => [
                     book.product_url,
                     book
@@ -584,239 +1022,6 @@ async function discoverBooks() {
         ).values()
     ];
 
-    console.log("");
-
-    console.log(
-        "----- STAGE 2 CHECKPOINT -----"
-    );
-
-    console.log(
-        `catalogue_pages=${cataloguePages}`
-    );
-
-    console.log(
-        `discovered=${discoveredBooks.length}`
-    );
-
-    console.log(
-        `unique_urls=${uniqueBooks.length}`
-    );
-
-    return uniqueBooks;
-}
-
-function extractBookRecord(
-    html,
-    bookUrl,
-    sourcePage
-) {
-    const $ =
-        cheerio.load(html);
-
-    const title =
-        $("div.product_main h1")
-            .text()
-            .trim();
-
-    const priceText =
-        $("div.product_main .price_color")
-            .first()
-            .text()
-            .trim();
-
-    const availabilityText =
-        $("div.product_main .availability")
-            .first()
-            .text()
-            .replace(/\s+/g, " ")
-            .trim();
-
-    const ratingText =
-        $("div.product_main .star-rating")
-            .attr("class")
-            ?.replace(
-                "star-rating",
-                ""
-            )
-            .trim() ||
-        null;
-
-    const description =
-        $("#product_description")
-            .next("p")
-            .text()
-            .trim() ||
-        null;
-
-    return {
-        title:
-            title || null,
-
-        product_url:
-            bookUrl,
-
-        price_text:
-            priceText || null,
-
-        availability_text:
-            availabilityText || null,
-
-        rating_text:
-            ratingText,
-
-        description:
-            description,
-
-        source_page:
-            sourcePage,
-
-        fetched_at:
-            new Date().toISOString()
-    };
-}
-
-async function extractAllBooks(
-    books
-) {
-    const records = [];
-
-    let successful = 0;
-
-    let failed = 0;
-
-    for (
-        const book
-        of books
-    ) {
-        try {
-            const html =
-                await fetchBookPage(
-                    book.product_url
-                );
-
-            const record =
-                extractBookRecord(
-                    html,
-
-                    book.product_url,
-
-                    book.source_page
-                );
-
-            records.push(record);
-
-            successful++;
-
-        } catch (error) {
-            failed++;
-
-            console.error(
-                `ERROR book=${book.product_url}: ${error.message}`
-            );
-        }
-    }
-
-    console.log("");
-
-    console.log(
-        "----- STAGE 3 CHECKPOINT -----"
-    );
-
-    console.log(
-        `detail_pages=${records.length}`
-    );
-
-    console.log(
-        `successful=${successful}`
-    );
-
-    console.log(
-        `failed=${failed}`
-    );
-
-    return records;
-}
-
-function normalizeAllBooks(
-    records
-) {
-    const normalizedRecords = [];
-
-    let valid = 0;
-
-    let invalid = 0;
-
-    for (
-        const rawRecord
-        of records
-    ) {
-        const result =
-            normalizeBook(
-                rawRecord
-            );
-
-        const normalizedBook = {
-            ...result.book,
-
-            validation_errors:
-                result.validation.errors
-        };
-
-        normalizedRecords.push(
-            normalizedBook
-        );
-
-        if (
-            result.validation.valid
-        ) {
-            valid++;
-        } else {
-            invalid++;
-        }
-    }
-
-    console.log("");
-
-    console.log(
-        "----- STAGE 4 CHECKPOINT -----"
-    );
-
-    console.log(
-        `records=${normalizedRecords.length}`
-    );
-
-    console.log(
-        `valid=${valid}`
-    );
-
-    console.log(
-        `invalid=${invalid}`
-    );
-
-    if (
-        normalizedRecords.length > 0
-    ) {
-        console.log("");
-
-        console.log(
-            "----- FIRST NORMALIZED RECORD -----"
-        );
-
-        console.log(
-            JSON.stringify(
-                normalizedRecords[0],
-                null,
-                2
-            )
-        );
-    }
-
-    return normalizedRecords;
-}
-
-function saveBooksToJson(
-    records
-) {
     const outputFile =
         path.join(
             OUTPUT_DIR,
@@ -827,7 +1032,7 @@ function saveBooksToJson(
         outputFile,
 
         JSON.stringify(
-            records,
+            uniqueRecords,
             null,
             2
         ),
@@ -838,41 +1043,267 @@ function saveBooksToJson(
     console.log("");
 
     console.log(
-        "----- STAGE 5 CHECKPOINT -----"
+        "----- STAGE 5 BOOK OUTPUT -----"
     );
 
     console.log(
-        `records_written=${records.length}`
+        `records_written=${uniqueRecords.length}`
     );
 
     console.log(
         `output=${outputFile}`
     );
+
+    return uniqueRecords;
+}
+
+function saveErrorsToJson(
+    failedRecords,
+    invalidRecords
+) {
+    const errorsFile =
+        path.join(
+            OUTPUT_DIR,
+            "errors.json"
+        );
+
+    const errors = [
+        ...failedRecords.map(
+            failure => ({
+                type:
+                    "fetch_failure",
+
+                ...failure
+            })
+        ),
+
+        ...invalidRecords.map(
+            invalid => ({
+                type:
+                    "validation_failure",
+
+                ...invalid
+            })
+        )
+    ];
+
+    fs.writeFileSync(
+        errorsFile,
+
+        JSON.stringify(
+            errors,
+            null,
+            2
+        ),
+
+        "utf8"
+    );
+
+    console.log(
+        `errors=${errorsFile}`
+    );
+}
+function saveRunReport() {
+
+    const finishedAt =
+        new Date();
+
+    const durationMs =
+        finishedAt.getTime() -
+        runStartedAt.getTime();
+
+    const report = {
+
+        started_at:
+            runStartedAt
+                .toISOString(),
+
+        finished_at:
+            finishedAt
+                .toISOString(),
+
+        duration_ms:
+            durationMs,
+
+        duration_seconds:
+            Number(
+                (
+                    durationMs /
+                    1000
+                ).toFixed(2)
+            ),
+
+        pages_fetched:
+            stats.pages_fetched,
+
+        cache_hits:
+            stats.cache_hits,
+
+        valid_records:
+            stats.valid_records,
+
+        invalid_records:
+            stats.invalid_records,
+
+        failed_pages:
+            stats.failed_pages,
+
+        retries:
+            stats.retries
+    };
+
+    const reportFile =
+        path.join(
+            OUTPUT_DIR,
+            "run-report.json"
+        );
+
+    fs.writeFileSync(
+        reportFile,
+
+        JSON.stringify(
+            report,
+            null,
+            2
+        ),
+
+        "utf8"
+    );
+
+    console.log("");
+
+    console.log(
+        "----- STAGE 5 RUN REPORT -----"
+    );
+
+    console.log(
+        JSON.stringify(
+            report,
+            null,
+            2
+        )
+    );
+
+    console.log("");
+
+    console.log(
+        `report=${reportFile}`
+    );
+
+    return report;
 }
 
 async function main() {
     const books =
         await discoverBooks();
 
-    const records =
+    const extraction =
         await extractAllBooks(
             books
         );
 
-    const normalizedRecords =
-        normalizeAllBooks(
-            records
+
+    console.log("");
+
+    console.log(
+        "----- STAGE 3 CHECKPOINT -----"
+    );
+
+    console.log(
+        `detail_pages=${extraction.records.length}`
+    );
+
+    console.log(
+        `successful=${extraction.successful}`
+    );
+
+    console.log(
+        `failed=${extraction.failed}`
+    );
+
+
+    if (
+        extraction.records.length > 0
+    ) {
+
+        console.log("");
+
+        console.log(
+            "----- FIRST RAW RECORD -----"
         );
 
-    saveBooksToJson(
-        normalizedRecords
+        console.log(
+            JSON.stringify(
+                extraction.records[0],
+                null,
+                2
+            )
+        );
+    }
+
+    const normalized =
+        normalizeAndValidateBooks(
+            extraction.records
+        );
+
+
+    console.log("");
+
+    console.log(
+        "----- STAGE 4 CHECKPOINT -----"
     );
+
+    console.log(
+        `records=${extraction.records.length}`
+    );
+
+    console.log(
+        `valid=${normalized.validBooks.length}`
+    );
+
+    console.log(
+        `invalid=${normalized.invalidBooks.length}`
+    );
+
+
+    if (
+        normalized.validBooks.length > 0
+    ) {
+
+        console.log("");
+
+        console.log(
+            "----- FIRST NORMALIZED RECORD -----"
+        );
+
+        console.log(
+            JSON.stringify(
+                normalized.validBooks[0],
+                null,
+                2
+            )
+        );
+    }
+
+    saveBooksToJson(
+        normalized.validBooks
+    );
+
+    saveErrorsToJson(
+        extraction.failedRecords,
+        normalized.invalidBooks
+    );
+
+    saveRunReport();
 }
 
-main().catch(error => {
-    console.error(
-        `ERROR: ${error.message}`
-    );
+main().catch(
+    error => {
 
-    process.exitCode = 1;
-});
+        console.error(
+            `ERROR: ${error.message}`
+        );
+
+        process.exitCode = 1;
+    }
+);
