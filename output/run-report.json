@@ -1,8 +1,8 @@
 {
-  "started_at": "2026-08-18T11:09:03.596Z",
-  "finished_at": "2026-08-18T11:09:04.322Z",
-  "duration_ms": 726,
-  "duration_seconds": 0.73,
+  "started_at": "2026-09-03T10:33:41.503Z",
+  "finished_at": "2026-09-03T10:33:41.757Z",
+  "duration_ms": 254,
+  "duration_seconds": 0.25,
   "pages_fetched": 0,
   "cache_hits": 63,
   "valid_records": 60,
